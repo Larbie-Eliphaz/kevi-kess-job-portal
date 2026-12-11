@@ -1,5 +1,5 @@
 const crypto = require('crypto');
-const { query } = require('../db');
+const { getCollection, newId } = require('../db');
 
 const COOKIE_NAME = 'kk_admin_session';
 const SESSION_HOURS = 8;
@@ -36,10 +36,13 @@ async function login(req, res, next) {
   try {
     const token = crypto.randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + SESSION_HOURS * 60 * 60 * 1000);
-    await query(`
-      INSERT INTO dbo.AdminSessions (TokenHash, ExpiresAt)
-      VALUES (@tokenHash, @expiresAt)
-    `, { tokenHash: hashToken(token), expiresAt });
+    await (await getCollection('AdminSessions')).insertOne({
+      _id: newId(),
+      tokenHash: hashToken(token),
+      expiresAt,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    });
     const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
     res.append('Set-Cookie', `${COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_HOURS * 60 * 60}${secure}`);
     res.json({ success: true, expiresAt });
@@ -52,9 +55,7 @@ async function logout(req, res, next) {
   try {
     const token = getToken(req);
     if (token) {
-      await query('DELETE FROM dbo.AdminSessions WHERE TokenHash = @tokenHash', {
-        tokenHash: hashToken(token)
-      });
+      await (await getCollection('AdminSessions')).deleteOne({ tokenHash: hashToken(token) });
     }
     clearCookie(res);
     res.json({ success: true });
@@ -67,12 +68,10 @@ async function requireAdmin(req, res, next) {
   try {
     const token = getToken(req);
     if (!token) return res.status(401).json({ error: 'Admin sign-in required.' });
-    const result = await query(`
-      SELECT TOP (1) Id AS _id
-      FROM dbo.AdminSessions
-      WHERE TokenHash = @tokenHash AND ExpiresAt > SYSUTCDATETIME()
-    `, { tokenHash: hashToken(token) });
-    const session = result.recordset[0];
+    const session = await (await getCollection('AdminSessions')).findOne({
+      tokenHash: hashToken(token),
+      expiresAt: { $gt: new Date() }
+    });
     if (!session) {
       clearCookie(res);
       return res.status(401).json({ error: 'Admin session expired. Please sign in again.' });

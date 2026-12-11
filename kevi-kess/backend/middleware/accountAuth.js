@@ -1,5 +1,5 @@
 const crypto = require('crypto');
-const { query } = require('../db');
+const { getCollection, newId } = require('../db');
 
 const COOKIE_NAME = 'kk_session';
 const SESSION_DAYS = 7;
@@ -24,10 +24,14 @@ function clearCookie(res) {
 async function createSession(account, res) {
   const token = crypto.randomBytes(32).toString('base64url');
   const expiresAt = new Date(Date.now() + SESSION_DAYS * 86400000);
-  await query(`
-    INSERT INTO dbo.Sessions (AccountId, TokenHash, ExpiresAt)
-    VALUES (@accountId, @tokenHash, @expiresAt)
-  `, { accountId: account._id, tokenHash: hashToken(token), expiresAt });
+  await (await getCollection('Sessions')).insertOne({
+    _id: newId(),
+    account: account._id,
+    tokenHash: hashToken(token),
+    expiresAt,
+    createdAt: new Date(),
+    updatedAt: new Date()
+  });
   setCookie(res, token);
 }
 
@@ -35,22 +39,22 @@ async function requireAuth(req, res, next) {
   try {
     const token = getToken(req);
     if (!token) return res.status(401).json({ error: 'Please sign in to continue.' });
-    const result = await query(`
-      SELECT TOP (1) s.Id AS sessionId, a.Id AS _id, a.Email AS email, a.Role AS role,
-        a.FullName AS fullName, a.Phone AS phone, a.Location AS location,
-        a.Skills AS skills, a.Experience AS experience, a.CompanyName AS companyName,
-        a.CompanyDescription AS companyDescription, a.CompanyWebsite AS companyWebsite
-      FROM dbo.Sessions s
-      INNER JOIN dbo.Accounts a ON a.Id = s.AccountId
-      WHERE s.TokenHash = @tokenHash AND s.ExpiresAt > SYSUTCDATETIME()
-    `, { tokenHash: hashToken(token) });
-    const session = result.recordset[0];
+    const session = await (await getCollection('Sessions')).findOne({
+      tokenHash: hashToken(token),
+      expiresAt: { $gt: new Date() }
+    });
     if (!session) {
       clearCookie(res);
       return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
     }
-    const { sessionId, ...account } = session;
-    req.account = account;
+    const account = await (await getCollection('Accounts')).findOne({ _id: session.account });
+    if (!account) {
+      clearCookie(res);
+      return res.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+    }
+    const { passwordHash, ...publicAccount } = account;
+    const sessionId = session._id;
+    req.account = publicAccount;
     req.sessionId = sessionId;
     next();
   } catch (err) {

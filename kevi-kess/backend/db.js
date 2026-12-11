@@ -1,70 +1,54 @@
-const fs = require('fs');
-const path = require('path');
-const sql = require('mssql/msnodesqlv8');
+const { randomUUID } = require('crypto');
+const { MongoClient } = require('mongodb');
 
-const server = process.env.SQL_SERVER || 'localhost';
-const database = process.env.SQL_DATABASE || 'kevi_kess';
-const instanceName = process.env.SQL_INSTANCE_NAME;
-const port = Number(process.env.SQL_PORT || 1433);
-const odbcDriver = process.env.SQL_ODBC_DRIVER || 'ODBC Driver 18 for SQL Server';
-const trustServerCertificate = process.env.SQL_TRUST_SERVER_CERTIFICATE === 'true';
-const serverAddress = instanceName ? `${server}\\${instanceName}` : `${server},${port}`;
-const odbcValue = (value) => `{${String(value).replace(/}/g, '}}')}}`;
-const connectionString = [
-  `Driver=${odbcValue(odbcDriver)}`,
-  `Server=${odbcValue(serverAddress)}`,
-  `Database=${odbcValue(database)}`,
-  'Trusted_Connection=Yes',
-  `Encrypt=${process.env.SQL_ENCRYPT === 'false' ? 'No' : 'Yes'}`,
-  `TrustServerCertificate=${trustServerCertificate ? 'Yes' : 'No'}`
-].join(';') + ';';
+const uri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017';
+const databaseName = process.env.MONGODB_DB || 'kevi_kess';
 
-const config = {
-  server,
-  database,
-  port,
-  driver: 'msnodesqlv8',
-  connectionString,
-  options: {
-    trustedConnection: true,
-    encrypt: process.env.SQL_ENCRYPT !== 'false',
-    trustServerCertificate,
-    ...(process.env.SQL_INSTANCE_NAME ? { instanceName: process.env.SQL_INSTANCE_NAME } : {})
-  },
-  pool: { max: 10, min: 0, idleTimeoutMillis: 30000 }
-};
+let clientPromise;
 
-let poolPromise;
-
-function getPool() {
-  if (!poolPromise) {
-    poolPromise = new sql.ConnectionPool(config).connect().catch((error) => {
-      poolPromise = null;
+function getClient() {
+  if (!clientPromise) {
+    clientPromise = MongoClient.connect(uri).catch((error) => {
+      clientPromise = null;
       throw error;
     });
   }
-  return poolPromise;
+  return clientPromise;
 }
 
-async function query(statement, parameters = {}) {
-  const pool = await getPool();
-  const request = pool.request();
-  for (const [name, value] of Object.entries(parameters)) {
-    if (typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) {
-      request.input(name, sql.UniqueIdentifier, value);
-    } else if (typeof value === 'string' && value.length > 4000) {
-      request.input(name, sql.NVarChar(sql.MAX), value);
-    } else {
-      request.input(name, value);
-    }
-  }
-  return request.query(statement);
+async function getDb() {
+  const client = await getClient();
+  return client.db(databaseName);
+}
+
+async function getCollection(name) {
+  const db = await getDb();
+  return db.collection(name);
 }
 
 async function initializeSchema() {
-  const pool = await getPool();
-  const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
-  await pool.request().batch(schema);
+  const db = await getDb();
+  await Promise.all([
+    db.collection('Accounts').createIndex({ email: 1 }, { unique: true }),
+    db.collection('Applicants').createIndex({ applicantId: 1 }, { unique: true }),
+    db.collection('Applications').createIndex(
+      { job: 1, candidate: 1 },
+      { unique: true }
+    ),
+    db.collection('Sessions').createIndex({ tokenHash: 1 }, { unique: true }),
+    db.collection('Sessions').createIndex({ account: 1 }),
+    db.collection('Sessions').createIndex({ expiresAt: 1 }),
+    db.collection('AdminSessions').createIndex({ tokenHash: 1 }, { unique: true }),
+    db.collection('AdminSessions').createIndex({ expiresAt: 1 }),
+    db.collection('Jobs').createIndex({ status: 1, createdAt: -1 }),
+    db.collection('Jobs').createIndex({ employer: 1, createdAt: -1 }),
+    db.collection('Applications').createIndex({ candidate: 1, createdAt: -1 }),
+    db.collection('Applications').createIndex({ employer: 1, status: 1 }),
+    db.collection('Notifications').createIndex({ account: 1, createdAt: -1 }),
+    db.collection('Candidates').createIndex({ createdAt: -1 }),
+    db.collection('Employers').createIndex({ createdAt: -1 }),
+    db.collection('Accounts').createIndex({ role: 1, createdAt: -1 })
+  ]);
 }
 
 function isValidId(value) {
@@ -72,4 +56,8 @@ function isValidId(value) {
     /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
-module.exports = { sql, getPool, query, initializeSchema, isValidId };
+function newId() {
+  return randomUUID();
+}
+
+module.exports = { getClient, getDb, getCollection, initializeSchema, isValidId, newId };

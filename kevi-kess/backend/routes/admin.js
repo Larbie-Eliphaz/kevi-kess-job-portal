@@ -1,5 +1,10 @@
 const express = require('express');
-const { query, isValidId } = require('../db');
+const crypto = require('crypto');
+const { getCollection, isValidId, newId } = require('../db');
+const { normalizeApplicantInput } = require('../applicantFields');
+const { passwordHash } = require('../passwords');
+const { sendApplicantCredentialsEmail } = require('../mailer');
+const { sendApplicantCredentialsSms } = require('../sms');
 const {
   APPLICATION_STATUSES,
   CANDIDATE_STATUSES,
@@ -8,19 +13,16 @@ const {
 } = require('../constants');
 
 const router = express.Router();
-
 const ENQUIRIES = {
   candidates: {
-    table: 'Candidates',
+    collection: 'Candidates',
     statuses: CANDIDATE_STATUSES,
-    columns: 'Id AS _id, Name AS name, Phone AS phone, Role AS role, Experience AS experience, Status AS status, Notes AS notes, Ip AS ip, UserAgent AS userAgent, CreatedAt AS createdAt, UpdatedAt AS updatedAt',
-    search: ['Name', 'Phone', 'Role', 'Experience']
+    search: ['name', 'phone', 'email', 'primaryPosition', 'yearsExperience', 'workArrangement']
   },
   employers: {
-    table: 'Employers',
+    collection: 'Employers',
     statuses: EMPLOYER_STATUSES,
-    columns: 'Id AS _id, Company AS company, Phone AS phone, Role AS role, [Count] AS count, Details AS details, Status AS status, Notes AS notes, Ip AS ip, UserAgent AS userAgent, CreatedAt AS createdAt, UpdatedAt AS updatedAt',
-    search: ['Company', 'Phone', 'Role', 'Details']
+    search: ['company', 'phone', 'role', 'details']
   }
 };
 
@@ -30,8 +32,10 @@ function pageOptions(req) {
   return { page, limit, offset: (page - 1) * limit };
 }
 
-function safeSearch(value) {
-  return `%${value.replace(/[\[\]%_]/g, (character) => `[${character}]`)}%`;
+function searchFilter(fields, value) {
+  if (typeof value !== 'string' || !value.trim()) return {};
+  const regex = new RegExp(value.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  return { $or: fields.map((field) => ({ [field]: regex })) };
 }
 
 function enquiryResult(row) {
@@ -39,35 +43,20 @@ function enquiryResult(row) {
   return { ...item, meta: { ip, userAgent } };
 }
 
-function addSearchCondition(where, params, fields, value) {
-  if (typeof value !== 'string' || !value.trim()) return;
-  params.q = safeSearch(value.trim());
-  where.push(`(${fields.map((field) => `${field} LIKE @q`).join(' OR ')})`);
-}
-
 for (const [path, config] of Object.entries(ENQUIRIES)) {
   router.get(`/${path}`, async (req, res, next) => {
     try {
       const { page, limit, offset } = pageOptions(req);
-      const where = [];
-      const params = { offset, limit };
-      if (config.statuses.includes(req.query.status)) {
-        where.push('Status = @status');
-        params.status = req.query.status;
-      }
-      addSearchCondition(where, params, config.search, req.query.q);
-      const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-      const [items, count] = await Promise.all([
-        query(`
-          SELECT ${config.columns} FROM dbo.${config.table}
-          ${clause} ORDER BY CreatedAt DESC
-          OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY
-        `, params),
-        query(`SELECT COUNT_BIG(*) AS total FROM dbo.${config.table} ${clause}`, params)
+      const filter = {};
+      if (config.statuses.includes(req.query.status)) filter.status = req.query.status;
+      Object.assign(filter, searchFilter(config.search, req.query.q));
+      const collection = await getCollection(config.collection);
+      const [items, total] = await Promise.all([
+        collection.find(filter).sort({ createdAt: -1 }).skip(offset).limit(limit).toArray(),
+        collection.countDocuments(filter)
       ]);
-      const total = Number(count.recordset[0].total);
       res.json({
-        items: items.recordset.map(enquiryResult),
+        items: items.map(enquiryResult),
         total,
         page,
         pages: Math.ceil(total / limit),
@@ -80,25 +69,19 @@ for (const [path, config] of Object.entries(ENQUIRIES)) {
     try {
       const { id } = req.params;
       if (!isValidId(id)) return res.status(400).json({ error: 'Invalid id.' });
-      const updates = [];
-      const params = { id };
+      const update = {};
       if (typeof req.body.status === 'string' && config.statuses.includes(req.body.status)) {
-        updates.push('Status = @status');
-        params.status = req.body.status;
+        update.status = req.body.status;
       }
-      if (typeof req.body.notes === 'string') {
-        updates.push('Notes = @notes');
-        params.notes = req.body.notes.slice(0, 2000);
-      }
-      if (!updates.length) return res.status(400).json({ error: 'Nothing to update.' });
-      const updated = await query(`
-        UPDATE dbo.${config.table}
-        SET ${updates.join(', ')}, UpdatedAt = SYSUTCDATETIME()
-        WHERE Id = @id
-      `, params);
-      if (!updated.rowsAffected[0]) return res.status(404).json({ error: 'Not found.' });
-      const result = await query(`SELECT ${config.columns} FROM dbo.${config.table} WHERE Id = @id`, { id });
-      res.json(enquiryResult(result.recordset[0]));
+      if (typeof req.body.notes === 'string') update.notes = req.body.notes.slice(0, 2000);
+      if (!Object.keys(update).length) return res.status(400).json({ error: 'Nothing to update.' });
+      const updated = await (await getCollection(config.collection)).findOneAndUpdate(
+        { _id: id },
+        { $set: { ...update, updatedAt: new Date() } },
+        { returnDocument: 'after' }
+      );
+      if (!updated) return res.status(404).json({ error: 'Not found.' });
+      res.json(enquiryResult(updated));
     } catch (err) { next(err); }
   });
 
@@ -106,8 +89,8 @@ for (const [path, config] of Object.entries(ENQUIRIES)) {
     try {
       const { id } = req.params;
       if (!isValidId(id)) return res.status(400).json({ error: 'Invalid id.' });
-      const deleted = await query(`DELETE FROM dbo.${config.table} WHERE Id = @id`, { id });
-      if (!deleted.rowsAffected[0]) return res.status(404).json({ error: 'Not found.' });
+      const deleted = await (await getCollection(config.collection)).deleteOne({ _id: id });
+      if (!deleted.deletedCount) return res.status(404).json({ error: 'Not found.' });
       res.json({ success: true });
     } catch (err) { next(err); }
   });
@@ -116,59 +99,186 @@ for (const [path, config] of Object.entries(ENQUIRIES)) {
 router.get('/accounts', async (req, res, next) => {
   try {
     const { page, limit, offset } = pageOptions(req);
-    const where = [];
-    const params = { offset, limit };
-    if (['candidate', 'employer'].includes(req.query.role)) {
-      where.push('Role = @role');
-      params.role = req.query.role;
-    }
-    addSearchCondition(where, params, ['Email', 'FullName', 'CompanyName', 'Phone', 'Location'], req.query.q);
-    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const [items, count] = await Promise.all([
-      query(`
-        SELECT Id AS _id, Email AS email, Role AS role, FullName AS fullName,
-          Phone AS phone, Location AS location, CompanyName AS companyName, CreatedAt AS createdAt
-        FROM dbo.Accounts ${clause}
-        ORDER BY CreatedAt DESC OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY
-      `, params),
-      query(`SELECT COUNT_BIG(*) AS total FROM dbo.Accounts ${clause}`, params)
+    const filter = {};
+    if (['candidate', 'employer'].includes(req.query.role)) filter.role = req.query.role;
+    Object.assign(filter, searchFilter(['email', 'fullName', 'companyName', 'phone', 'location'], req.query.q));
+    const collection = await getCollection('Accounts');
+    const [items, total] = await Promise.all([
+      collection.find(filter, {
+        projection: { passwordHash: 0, skills: 0, experience: 0, companyDescription: 0, companyWebsite: 0 }
+      }).sort({ createdAt: -1 }).skip(offset).limit(limit).toArray(),
+      collection.countDocuments(filter)
     ]);
-    const total = Number(count.recordset[0].total);
-    res.json({ items: items.recordset, total, page, pages: Math.ceil(total / limit) });
+    res.json({ items, total, page, pages: Math.ceil(total / limit) });
+  } catch (err) { next(err); }
+});
+
+router.get('/applicants', async (req, res, next) => {
+  try {
+    const { page, limit, offset } = pageOptions(req);
+    const filter = {};
+    Object.assign(filter, searchFilter(
+      ['applicantId', 'fullName', 'phoneNumber', 'emailAddress', 'primaryPosition'],
+      req.query.q
+    ));
+    const collection = await getCollection('Applicants');
+    const [items, total] = await Promise.all([
+      collection.find(filter).sort({ dateReceived: -1 }).skip(offset).limit(limit).toArray(),
+      collection.countDocuments(filter)
+    ]);
+    res.json({ items, total, page, pages: Math.ceil(total / limit) });
+  } catch (err) { next(err); }
+});
+
+router.post('/applicants', async (req, res, next) => {
+  try {
+    const { input, errors } = normalizeApplicantInput(req.body || {});
+    if (errors.length) return res.status(400).json({ errors });
+
+    const requestId = req.body && req.body.requestId;
+    if (requestId && !isValidId(requestId)) {
+      return res.status(400).json({ error: 'Invalid applicant request id.' });
+    }
+    if (requestId) {
+      const request = await (await getCollection('Candidates')).findOne({ _id: requestId });
+      if (!request) return res.status(404).json({ error: 'Applicant request not found.' });
+    }
+
+    const email = input.emailAddress.toLowerCase();
+    const accounts = await getCollection('Accounts');
+    if (await accounts.findOne({ email })) {
+      return res.status(409).json({ error: 'An account with this email already exists.' });
+    }
+
+    const temporaryPassword = crypto.randomBytes(9).toString('base64url');
+    const now = new Date();
+    const fullName = [input.surname, input.firstName, input.otherNames]
+      .filter(Boolean)
+      .join(' ');
+    const account = {
+      _id: newId(),
+      email,
+      passwordHash: await passwordHash(temporaryPassword),
+      role: 'candidate',
+      fullName,
+      phone: input.phoneNumber,
+      location: input.residentialAddress || '',
+      skills: input.languagesSpoken || '',
+      experience: input.yearsExperience ? `${input.yearsExperience} years` : '',
+      companyName: '',
+      companyDescription: '',
+      companyWebsite: '',
+      mustChangePassword: true,
+      temporaryPasswordExpiresAt: new Date(now.getTime() + 7 * 86400000),
+      createdBy: 'organization',
+      createdAt: now,
+      updatedAt: now
+    };
+    await accounts.insertOne(account);
+
+    try {
+      const counter = await (await getCollection('ApplicantCounters')).findOneAndUpdate(
+        { _id: 'applicantId' },
+        { $inc: { seq: 1 } },
+        { upsert: true, returnDocument: 'after' }
+      );
+      const applicantId = `KK-${String(counter.seq).padStart(4, '0')}`;
+      const applicant = {
+        _id: newId(),
+        applicantId,
+        fullName,
+        ...input,
+        accountId: account._id,
+        ...(requestId ? { requestId } : {}),
+        createdAt: now,
+        updatedAt: now
+      };
+      await (await getCollection('Applicants')).insertOne(applicant);
+      await accounts.updateOne(
+        { _id: account._id },
+        { $set: { applicantId: applicant._id, updatedAt: now } }
+      );
+      if (requestId) {
+        await (await getCollection('Candidates')).updateOne(
+          { _id: requestId },
+          { $set: { status: 'contacted', updatedAt: now } }
+        );
+      }
+      const credentials = {
+        fullName,
+        email,
+        phone: input.phoneNumber,
+        temporaryPassword
+      };
+      const [emailDelivery, smsDelivery] = await Promise.allSettled([
+        sendApplicantCredentialsEmail(credentials),
+        sendApplicantCredentialsSms(credentials)
+      ]);
+      const delivery = {
+        email: emailDelivery.status === 'fulfilled'
+          ? { status: 'sent' }
+          : { status: 'failed', error: emailDelivery.reason.message },
+        sms: smsDelivery.status === 'fulfilled'
+          ? { status: 'sent' }
+          : { status: 'failed', error: smsDelivery.reason.message }
+      };
+      const deliveryAt = new Date();
+      await accounts.updateOne(
+        { _id: account._id },
+        {
+          $set: {
+            credentialDelivery: delivery,
+            credentialDeliveryAt: deliveryAt,
+            updatedAt: deliveryAt
+          }
+        }
+      );
+      await (await getCollection('Applicants')).updateOne(
+        { _id: applicant._id },
+        {
+          $set: {
+            credentialDelivery: delivery,
+            credentialDeliveryAt: deliveryAt,
+            updatedAt: deliveryAt
+          }
+        }
+      );
+      res.status(201).json({
+        applicant,
+        accountEmail: email,
+        temporaryPassword,
+        delivery
+      });
+    } catch (error) {
+      await accounts.deleteOne({ _id: account._id });
+      throw error;
+    }
   } catch (err) { next(err); }
 });
 
 router.get('/jobs', async (req, res, next) => {
   try {
     const { page, limit, offset } = pageOptions(req);
-    const where = [];
-    const params = { offset, limit };
-    if (JOB_STATUSES.includes(req.query.status)) {
-      where.push('j.Status = @status');
-      params.status = req.query.status;
-    }
-    addSearchCondition(where, params, ['j.Title', 'j.Sector', 'j.Location', 'j.Description'], req.query.q);
-    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const [items, count] = await Promise.all([
-      query(`
-        SELECT j.Id AS _id, j.EmployerId AS employerId, j.Title AS title, j.Sector AS sector,
-          j.Location AS location, j.EmploymentType AS employmentType, j.Salary AS salary,
-          j.Description AS description, j.Requirements AS requirements, j.Status AS status,
-          j.CreatedAt AS createdAt, j.UpdatedAt AS updatedAt,
-          a.CompanyName AS employerCompanyName, a.Email AS employerEmail
-        FROM dbo.Jobs j
-        INNER JOIN dbo.Accounts a ON a.Id = j.EmployerId
-        ${clause} ORDER BY j.CreatedAt DESC
-        OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY
-      `, params),
-      query(`SELECT COUNT_BIG(*) AS total FROM dbo.Jobs j ${clause}`, params)
+    const filter = {};
+    if (JOB_STATUSES.includes(req.query.status)) filter.status = req.query.status;
+    Object.assign(filter, searchFilter(['title', 'sector', 'location', 'description'], req.query.q));
+    const collection = await getCollection('Jobs');
+    const [jobs, total] = await Promise.all([
+      collection.find(filter).sort({ createdAt: -1 }).skip(offset).limit(limit).toArray(),
+      collection.countDocuments(filter)
     ]);
-    const total = Number(count.recordset[0].total);
-    const result = items.recordset.map(({ employerId, employerCompanyName, employerEmail, ...job }) => ({
+    const employers = await (await getCollection('Accounts'))
+      .find({ _id: { $in: jobs.map((job) => job.employer) } }).toArray();
+    const employerMap = new Map(employers.map((employer) => [employer._id, employer]));
+    const items = jobs.map(({ employer: employerId, ...job }) => ({
       ...job,
-      employer: { _id: employerId, companyName: employerCompanyName, email: employerEmail }
+      employer: {
+        _id: employerId,
+        companyName: employerMap.get(employerId)?.companyName,
+        email: employerMap.get(employerId)?.email
+      }
     }));
-    res.json({ items: result, total, page, pages: Math.ceil(total / limit), statuses: JOB_STATUSES });
+    res.json({ items, total, page, pages: Math.ceil(total / limit), statuses: JOB_STATUSES });
   } catch (err) { next(err); }
 });
 
@@ -178,62 +288,48 @@ router.patch('/jobs/:id', async (req, res, next) => {
     const status = req.body && req.body.status;
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid id.' });
     if (!JOB_STATUSES.includes(status)) return res.status(400).json({ error: 'Choose open or closed status.' });
-    const result = await query(`
-      UPDATE dbo.Jobs SET Status = @status, UpdatedAt = SYSUTCDATETIME()
-      WHERE Id = @id
-    `, { id, status });
-    if (!result.rowsAffected[0]) return res.status(404).json({ error: 'Not found.' });
-    const updated = await query(`
-      SELECT Id AS _id, EmployerId AS employer, Title AS title, Sector AS sector,
-        Location AS location, EmploymentType AS employmentType, Salary AS salary,
-        Description AS description, Requirements AS requirements, Status AS status,
-        CreatedAt AS createdAt, UpdatedAt AS updatedAt
-      FROM dbo.Jobs WHERE Id = @id
-    `, { id });
-    res.json(updated.recordset[0]);
+    const updated = await (await getCollection('Jobs')).findOneAndUpdate(
+      { _id: id },
+      { $set: { status, updatedAt: new Date() } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) return res.status(404).json({ error: 'Not found.' });
+    res.json(updated);
   } catch (err) { next(err); }
 });
 
 router.get('/applications', async (req, res, next) => {
   try {
     const { page, limit, offset } = pageOptions(req);
-    const params = { offset, limit };
-    const clause = APPLICATION_STATUSES.includes(req.query.status) ? 'WHERE ap.Status = @status' : '';
-    if (clause) params.status = req.query.status;
-    const [items, count] = await Promise.all([
-      query(`
-        SELECT ap.Id AS _id, ap.JobId AS jobId, ap.CandidateId AS candidateId,
-          ap.EmployerId AS employerId, ap.CoverLetter AS coverLetter, ap.Status AS status,
-          ap.CreatedAt AS createdAt, ap.UpdatedAt AS updatedAt,
-          j.Title AS jobTitle, c.Email AS candidateEmail, c.FullName AS candidateFullName,
-          e.Email AS employerEmail, e.CompanyName AS employerCompanyName
-        FROM dbo.Applications ap
-        INNER JOIN dbo.Jobs j ON j.Id = ap.JobId
-        INNER JOIN dbo.Accounts c ON c.Id = ap.CandidateId
-        INNER JOIN dbo.Accounts e ON e.Id = ap.EmployerId
-        ${clause} ORDER BY ap.CreatedAt DESC
-        OFFSET @offset ROWS FETCH NEXT @limit ROWS ONLY
-      `, params),
-      query(`SELECT COUNT_BIG(*) AS total FROM dbo.Applications ap ${clause}`, params)
+    const filter = {};
+    if (APPLICATION_STATUSES.includes(req.query.status)) filter.status = req.query.status;
+    const collection = await getCollection('Applications');
+    const [applications, total] = await Promise.all([
+      collection.find(filter).sort({ createdAt: -1 }).skip(offset).limit(limit).toArray(),
+      collection.countDocuments(filter)
     ]);
-    const total = Number(count.recordset[0].total);
-    const result = items.recordset.map((row) => ({
-      _id: row._id,
-      coverLetter: row.coverLetter,
-      status: row.status,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-      job: { _id: row.jobId, title: row.jobTitle },
-      candidate: { _id: row.candidateId, email: row.candidateEmail, fullName: row.candidateFullName },
-      employer: { _id: row.employerId, email: row.employerEmail, companyName: row.employerCompanyName }
+    const ids = [...new Set(applications.flatMap((application) => [application.job, application.candidate, application.employer]))];
+    const [jobs, accounts] = await Promise.all([
+      (await getCollection('Jobs')).find({ _id: { $in: ids } }).toArray(),
+      (await getCollection('Accounts')).find({ _id: { $in: ids } }).toArray()
+    ]);
+    const jobMap = new Map(jobs.map((job) => [job._id, job]));
+    const accountMap = new Map(accounts.map((account) => [account._id, account]));
+    const items = applications.map(({ job: jobId, candidate: candidateId, employer: employerId, ...application }) => ({
+      ...application,
+      job: { _id: jobId, title: jobMap.get(jobId)?.title },
+      candidate: {
+        _id: candidateId,
+        email: accountMap.get(candidateId)?.email,
+        fullName: accountMap.get(candidateId)?.fullName
+      },
+      employer: {
+        _id: employerId,
+        email: accountMap.get(employerId)?.email,
+        companyName: accountMap.get(employerId)?.companyName
+      }
     }));
-    res.json({
-      items: result,
-      total,
-      page,
-      pages: Math.ceil(total / limit),
-      statuses: APPLICATION_STATUSES
-    });
+    res.json({ items, total, page, pages: Math.ceil(total / limit), statuses: APPLICATION_STATUSES });
   } catch (err) { next(err); }
 });
 
@@ -243,37 +339,36 @@ router.patch('/applications/:id', async (req, res, next) => {
     const status = req.body && req.body.status;
     if (!isValidId(id)) return res.status(400).json({ error: 'Invalid id.' });
     if (!APPLICATION_STATUSES.includes(status)) return res.status(400).json({ error: 'Choose a valid application status.' });
-    const result = await query(`
-      UPDATE dbo.Applications SET Status = @status, UpdatedAt = SYSUTCDATETIME()
-      WHERE Id = @id
-    `, { id, status });
-    if (!result.rowsAffected[0]) return res.status(404).json({ error: 'Not found.' });
-    const updated = await query(`
-      SELECT Id AS _id, JobId AS job, CandidateId AS candidate, EmployerId AS employer,
-        CoverLetter AS coverLetter, Status AS status, CreatedAt AS createdAt, UpdatedAt AS updatedAt
-      FROM dbo.Applications WHERE Id = @id
-    `, { id });
-    res.json(updated.recordset[0]);
+    const updated = await (await getCollection('Applications')).findOneAndUpdate(
+      { _id: id },
+      { $set: { status, updatedAt: new Date() } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) return res.status(404).json({ error: 'Not found.' });
+    res.json(updated);
   } catch (err) { next(err); }
 });
 
 router.get('/stats', async (req, res, next) => {
   try {
-    const result = await query(`
-      SELECT
-        (SELECT COUNT_BIG(*) FROM dbo.Candidates) AS candidates,
-        (SELECT COUNT_BIG(*) FROM dbo.Candidates WHERE Status = N'new') AS newCandidates,
-        (SELECT COUNT_BIG(*) FROM dbo.Employers) AS employers,
-        (SELECT COUNT_BIG(*) FROM dbo.Employers WHERE Status = N'new') AS newEmployers,
-        (SELECT COUNT_BIG(*) FROM dbo.Accounts WHERE Role = N'candidate') AS candidateAccounts,
-        (SELECT COUNT_BIG(*) FROM dbo.Accounts WHERE Role = N'employer') AS employerAccounts,
-        (SELECT COUNT_BIG(*) FROM dbo.Jobs) AS jobs,
-        (SELECT COUNT_BIG(*) FROM dbo.Jobs WHERE Status = N'open') AS openJobs,
-        (SELECT COUNT_BIG(*) FROM dbo.Applications) AS applications
-    `);
-    const stats = result.recordset[0];
-    for (const key of Object.keys(stats)) stats[key] = Number(stats[key]);
-    res.json(stats);
+    const db = await getCollection('Candidates');
+    const [candidates, newCandidates, employers, newEmployers, candidateAccounts,
+      employerAccounts, jobs, openJobs, applications, registeredApplicants] = await Promise.all([
+      db.countDocuments(),
+      db.countDocuments({ status: 'new' }),
+      (await getCollection('Employers')).countDocuments(),
+      (await getCollection('Employers')).countDocuments({ status: 'new' }),
+      (await getCollection('Accounts')).countDocuments({ role: 'candidate' }),
+      (await getCollection('Accounts')).countDocuments({ role: 'employer' }),
+      (await getCollection('Jobs')).countDocuments(),
+      (await getCollection('Jobs')).countDocuments({ status: 'open' }),
+      (await getCollection('Applications')).countDocuments(),
+      (await getCollection('Applicants')).countDocuments()
+    ]);
+    res.json({
+      candidates, newCandidates, employers, newEmployers,
+      candidateAccounts, employerAccounts, jobs, openJobs, applications, registeredApplicants
+    });
   } catch (err) { next(err); }
 });
 

@@ -1,33 +1,46 @@
 # Kevi Kess Resources
 
-The project is split into a React frontend and an Express/Microsoft SQL Server backend:
+The project is split into a React frontend and an Express/MongoDB backend:
 
 - `frontend/` contains the Vite/React application.
-- `backend/` contains the Express server, SQL queries, database schema, API routes, and authentication middleware.
+- `backend/` contains the Express server, MongoDB access, API routes, email delivery, and authentication middleware.
 
 ## Development
 
-1. Install Node.js 18+, Microsoft SQL Server, and ODBC Driver 18 for SQL Server.
+1. Install Node.js 18+ and MongoDB, or use a hosted MongoDB service.
 2. Run `npm install`.
-3. Create an empty database named `kevi_kess` in SQL Server.
-4. Copy `.env.example` to `.env` (or update your existing `.env`). Configure `SQL_SERVER`, `SQL_DATABASE`, and optional `SQL_INSTANCE_NAME`; the backend uses Windows integrated authentication for the Windows account running Node. Set `ADMIN_USER` and a strong `ADMIN_PASSWORD`.
-5. In one terminal run `npm run dev:backend`.
-6. In another terminal run `npm run dev:frontend`.
-7. Open the Vite URL shown in the frontend terminal (normally http://localhost:5173).
+3. Copy `.env.example` to `.env` (or update your existing `.env`). Configure `MONGODB_URI` and `MONGODB_DB`. Set `ADMIN_USER` and a strong `ADMIN_PASSWORD`.
+4. Configure `ORGANIZATION_EMAIL` and the SMTP settings so applicant registration requests and applicant credentials can be emailed.
+5. To send temporary credentials by SMS, configure `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER`.
+6. In one terminal run `npm run dev:backend`.
+7. In another terminal run `npm run dev:frontend`.
+8. Open the Vite URL shown in the frontend terminal (normally http://localhost:5173).
 
 Vite proxies `/api` requests to the Express server on port 3000. Alternatively, use `npm run build` and `npm start` to serve the built React app from Express at http://localhost:3000.
-On startup, the backend creates any missing application tables and indexes. The Windows account running Node must have permission to connect to the database and create these objects. For production SQL Server instances, configure a trusted certificate instead of enabling `SQL_TRUST_SERVER_CERTIFICATE`.
-This setup starts with an empty SQL database; it does not copy records from the previous MongoDB database. Existing MongoDB data is left untouched.
+The backend creates the required MongoDB collections and indexes on startup. Existing MongoDB data is left untouched.
 
 ## Existing API
 
-The backend API remains available under `/api`. The React portal uses the existing account, job, application, notification, enquiry, and admin endpoints. `GET /health` reports server and SQL Server status.
+The backend API remains available under `/api`. The React portal uses the account, job, application, notification, enquiry, and admin endpoints. `GET /health` reports server and MongoDB status.
 
 Public enquiry form endpoints are rate limited to 15 requests per 15 minutes per IP. Account and admin sign-in endpoints have separate limits. In production, use HTTPS; session cookies are marked `Secure` when `NODE_ENV=production`. Set `TRUST_PROXY=1` only when deployed behind a trusted reverse proxy.
 
 ## Main pages
 
-- `/` – public website and candidate/employer enquiry forms
+- `/` – public website, applicant registration request, and employer enquiry forms
 - `/portal` – job search, candidate accounts, and employer workspace
 - `/admin/login` – admin sign in
-- `/admin` – admin dashboard for enquiries and marketplace activity
+- `/admin` – admin dashboard for applicant requests, full office applicant capture, and marketplace activity
+
+## Applicant registration workflow
+
+1. A jobseeker submits the public registration request with their name, phone, email, position, experience, and work arrangement.
+2. The request is saved and emailed to `ORGANIZATION_EMAIL`.
+3. The organization responds directly to the applicant and arranges an office visit.
+4. An administrator opens the request in `/admin`, chooses **Capture applicant**, and completes the workbook-based applicant form.
+5. The captured applicant record receives a generated `KK-0001` style form number and is stored in MongoDB.
+6. The system creates a candidate account using the applicant email and sends the temporary credentials by email and SMS when those providers are configured.
+7. The admin dashboard shows the email/SMS delivery result and retains a copy button as a fallback.
+8. The applicant signs in and must choose a strong new password before accessing the account.
+
+Candidate accounts cannot be created through the public account registration form; they must be created by the organization from the office applicant capture form.

@@ -1,8 +1,9 @@
 const express = require('express');
-const { query } = require('../db');
-const { SECTORS } = require('../constants');
+const { getCollection, newId } = require('../db');
+const { sendApplicantRequestEmail } = require('../mailer');
 
 const router = express.Router();
+const APPLICANT_POSITIONS = ['Housekeeper', 'Cook', 'Security / Bodyguard', 'Driver', 'Waiter / Waitress', 'Other'];
 
 const str = (v) => (typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '');
 const PHONE_RE = /^[+()\d\s.-]{7,30}$/;
@@ -18,23 +19,52 @@ router.post('/candidates', async (req, res, next) => {
     const doc = {
       name: str(b.name),
       phone: str(b.phone),
-      role: str(b.role),
-      experience: str(b.experience)
+      email: str(b.email).toLowerCase(),
+      primaryPosition: str(b.primaryPosition),
+      yearsExperience: str(b.yearsExperience),
+      workArrangement: str(b.workArrangement)
     };
     const errors = [];
     if (!doc.name) errors.push('Full name is required.');
     if (doc.name.length > 120) errors.push('Full name must be 120 characters or fewer.');
     if (!PHONE_RE.test(doc.phone)) errors.push('A valid phone number is required.');
-    if (!SECTORS.includes(doc.role)) errors.push('Please choose a valid sector.');
-    if (doc.experience.length > 2000) errors.push('Experience must be 2000 characters or fewer.');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(doc.email)) errors.push('A valid email address is required.');
+    if (!APPLICANT_POSITIONS.includes(doc.primaryPosition)) errors.push('Please choose a valid position.');
+    if (doc.yearsExperience && (!Number.isFinite(Number(doc.yearsExperience)) || Number(doc.yearsExperience) < 0)) {
+      errors.push('Years of experience must be a positive number.');
+    }
+    if (doc.workArrangement && !['Live-in', 'Live-out', 'Either'].includes(doc.workArrangement)) {
+      errors.push('Please choose a valid work arrangement.');
+    }
     if (errors.length) return res.status(400).json({ success: false, errors });
 
-    const saved = await query(`
-      INSERT INTO dbo.Candidates (Name, Phone, Role, Experience, Ip, UserAgent)
-      OUTPUT INSERTED.Id AS id
-      VALUES (@name, @phone, @role, @experience, @ip, @userAgent)
-    `, { ...doc, ...metadata(req) });
-    res.status(201).json({ success: true, id: saved.recordset[0].id });
+    const now = new Date();
+    const id = newId();
+    const collection = await getCollection('Candidates');
+    await collection.insertOne({
+      _id: id,
+      ...doc,
+      ...metadata(req),
+      status: 'new',
+      notes: '',
+      emailStatus: 'pending',
+      createdAt: now,
+      updatedAt: now
+    });
+    try {
+      await sendApplicantRequestEmail(doc);
+      await collection.updateOne(
+        { _id: id },
+        { $set: { emailStatus: 'sent', emailSentAt: new Date(), updatedAt: new Date() } }
+      );
+      res.status(201).json({ success: true, id });
+    } catch (error) {
+      await collection.updateOne(
+        { _id: id },
+        { $set: { emailStatus: 'failed', updatedAt: new Date() } }
+      );
+      next(error);
+    }
   } catch (err) { next(err); }
 });
 
@@ -61,12 +91,18 @@ router.post('/employers', async (req, res, next) => {
     }
     if (errors.length) return res.status(400).json({ success: false, errors });
 
-    const saved = await query(`
-      INSERT INTO dbo.Employers (Company, Phone, Role, [Count], Details, Ip, UserAgent)
-      OUTPUT INSERTED.Id AS id
-      VALUES (@company, @phone, @role, @count, @details, @ip, @userAgent)
-    `, { ...doc, ...metadata(req) });
-    res.status(201).json({ success: true, id: saved.recordset[0].id });
+    const now = new Date();
+    const id = newId();
+    await (await getCollection('Employers')).insertOne({
+      _id: id,
+      ...doc,
+      ...metadata(req),
+      status: 'new',
+      notes: '',
+      createdAt: now,
+      updatedAt: now
+    });
+    res.status(201).json({ success: true, id });
   } catch (err) { next(err); }
 });
 

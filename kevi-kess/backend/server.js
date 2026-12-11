@@ -3,7 +3,7 @@ require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
 const express = require('express');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
-const { query, initializeSchema } = require('./db');
+const { getDb, initializeSchema } = require('./db');
 
 const adminAuth = require('./middleware/adminAuth');
 const publicRoutes = require('./routes/public');
@@ -52,7 +52,7 @@ app.use('/api', formLimiter, publicRoutes);
 
 app.get('/health', async (req, res, next) => {
   try {
-    await query('SELECT 1 AS connected');
+    await getDb().then((db) => db.command({ ping: 1 }));
     res.json({ ok: true, db: true });
   } catch (err) {
     next(err);
@@ -64,7 +64,13 @@ app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }));
 // Error handler
 app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') return res.status(400).json({ success: false, errors: ['Invalid JSON.'] });
-  if ([2601, 2627].includes(err.number)) return res.status(409).json({ error: 'This record already exists.' });
+  if (err.code === 11000) return res.status(409).json({ error: 'This record already exists.' });
+  if (err.code === 'EMAIL_NOT_CONFIGURED') {
+    return res.status(503).json({ success: false, errors: ['The applicant request was saved, but email is not configured yet.'] });
+  }
+  if (err.code === 'EMAIL_SEND_FAILED') {
+    return res.status(502).json({ success: false, errors: ['The applicant request was saved, but the email could not be sent.'] });
+  }
   console.error(err);
   res.status(500).json({ success: false, errors: ['Server error. Please try again.'] });
 });
@@ -79,10 +85,10 @@ app.get('*', (req, res) => {
 
 initializeSchema()
   .then(() => {
-    console.log(`SQL Server connected: ${process.env.SQL_SERVER || 'localhost'}/${process.env.SQL_DATABASE || 'kevi_kess'}`);
+    console.log(`MongoDB connected: ${process.env.MONGODB_DB || 'kevi_kess'}`);
     app.listen(PORT, () => console.log(`Server running at http://localhost:${PORT}`));
   })
   .catch((err) => {
-    console.error('Could not connect to SQL Server or initialize the database schema.\n', err);
+    console.error('Could not connect to MongoDB or initialize the database schema.\n', err);
     process.exit(1);
   });
