@@ -11,6 +11,7 @@ const adminRoutes = require('./routes/admin');
 const marketplaceRoutes = require('./routes/marketplace');
 
 const PORT = process.env.PORT || 3000;
+const isVercel = process.env.VERCEL === '1';
 
 const app = express();
 if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1);
@@ -83,12 +84,20 @@ app.get('*', (req, res) => {
   });
 });
 
-initializeSchema()
-  .then(() => {
-    console.log(`MongoDB connected: ${process.env.MONGODB_DB || 'kevi_kess'}`);
+async function start() {
+  await initializeSchema();
+  console.log(`MongoDB connected: ${process.env.MONGODB_DB || 'kevi_kess'}`);
+  if (!isVercel) {
     app.listen(PORT, () => console.log(`Server running at http://localhost:${PORT}`));
-  })
-  .catch((err) => {
+  }
+}
+
+if (isVercel) {
+  module.exports = app;
+  app.ready = start();
+} else {
+  start().catch((err) => {
     console.error('Could not connect to MongoDB or initialize the database schema.\n', err);
     process.exit(1);
   });
+}

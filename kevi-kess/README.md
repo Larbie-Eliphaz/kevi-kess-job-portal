@@ -44,3 +44,20 @@ Public enquiry form endpoints are rate limited to 15 requests per 15 minutes per
 8. The applicant signs in and must choose a strong new password before accessing the account.
 
 Candidate accounts cannot be created through the public account registration form; they must be created by the organization from the office applicant capture form.
+
+## Vercel + MongoDB Atlas deployment
+
+1. Create a MongoDB Atlas cluster and database user. Add `0.0.0.0/0` to the Atlas network access list for Vercel serverless access.
+2. In Vercel, import this repository and keep the default build settings from `vercel.json`.
+3. Add these environment variables in Vercel:
+   - `MONGODB_URI` — the Atlas connection string
+   - `MONGODB_DB` — the database name, for example `kevi_kess`
+   - `ADMIN_USER` — a non-default administrator username
+   - `ADMIN_PASSWORD` — a strong production password
+   - `TRUST_PROXY` — `1` when Vercel proxy headers should be trusted
+   - `ORGANIZATION_EMAIL`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` — for email
+   - `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER` — for SMS
+4. Deploy the project. Vercel serves `frontend/dist` and routes `/api/*` and `/health` to the Express serverless function.
+5. Open the generated Vercel URL and verify `/health` returns `{ "ok": true, "db": true }`.
+
+The frontend and API are deployed from the same Vercel project, so browser API requests use the same origin.
