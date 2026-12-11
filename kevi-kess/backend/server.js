@@ -1,5 +1,4 @@
 const path = require('path');
-require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
 const express = require('express');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
@@ -12,6 +11,10 @@ const marketplaceRoutes = require('./routes/marketplace');
 
 const PORT = process.env.PORT || 3000;
 const isVercel = process.env.VERCEL === '1';
+
+if (!isVercel) {
+  require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
+}
 
 const app = express();
 if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1);
